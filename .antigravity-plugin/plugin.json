@@ -1,0 +1,12 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-telegram-remote",
+  "displayName": "Telegram Remote Setup",
+  "description": "Guide the installation of Telegram Remote on a Linux VPS using the Google Antigravity CLI already installed on that server.",
+  "version": "0.1.0",
+  "author": {
+    "name": "shixiaoheia",
+    "url": "https://github.com/shixiaoheia"
+  },
+  "repository": "https://github.com/shixiaoheia/agy-telegram-remote"
+}

@@ -13,8 +13,7 @@ try:
 except ImportError:
     from common import ROOT, config_values, settings_at
 from agy_runner import Result, SMOKE_PROMPT, build_command
-from manage import (auth_login, check_token, classify_auth_error, main, oauth_environment,
-                    redact_auth_data, service_unit, smoke)
+from manage import auth_login, check_token, main, oauth_environment, service_unit, smoke
 from settings import ConfigError, Settings, parse_env
 from telegram_api import TelegramError
 
@@ -278,6 +277,53 @@ if confirm_service_stop; then exit 9; fi
     def test_bash_syntax(self):
         subprocess.run(["bash", "-n", str(ROOT / "install.sh")], check=True)
 
+    def test_supported_architecture_uses_a_64_bit_userland(self):
+        for arch, bits, supported in (("x86_64", "64", True), ("aarch64", "64", True),
+                                      ("x86_64", "32", False), ("armv7l", "32", False),
+                                      ("riscv64", "64", False)):
+            with self.subTest(arch=arch, bits=bits):
+                result = subprocess.run([
+                    "bash", "-c", 'source "$1"; supported_arch "$2" "$3"', "_",
+                    str(ROOT / "install.sh"), arch, bits,
+                ])
+                self.assertEqual(result.returncode == 0, supported)
+
+    def test_reuse_requires_a_real_root_controlled_executable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            agy = base / "agy"
+            agy.touch(mode=0o700)
+            linked = base / "linked"
+            linked.symlink_to(agy)
+            source = r'''
+source "$1"
+stat() {
+  if [[ "$2" == %u ]]; then
+    [[ "$4" != "$third_party" ]] && echo 0 || echo 1000
+  elif [[ "$4" == "$writable_parent" ]]; then
+    echo 0775
+  else
+    echo 0755
+  fi
+}
+third_party="$3"
+writable_parent="$4"
+check_existing_agy "$2"
+'''
+            for target, unowned, writable, expected in (
+                (agy, "", "", ""),
+                (base / "missing", "", "", "找不到"),
+                (linked, "", "", "符号链接"),
+                (agy, str(agy), "", "root 管理"),
+                (agy, "", str(base), "仅 root 可写"),
+            ):
+                with self.subTest(target=target, unowned=unowned, writable=writable):
+                    result = subprocess.run(["bash", "-c", source, "_", str(ROOT / "install.sh"),
+                                             str(target), unowned, writable],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, not expected, result.stderr)
+                    self.assertIn(expected, result.stderr)
+
     def test_supported_os_matrix(self):
         for name, version, supported in [
             ("debian", "12", True), ("debian", "13", True), ("debian", "11", False),
@@ -432,6 +478,26 @@ if confirm_service_stop; then exit 9; fi
             self.assertEqual(value.timeout, 321)
             self.assertEqual(value.workspace, work_dir)
 
+    def test_prepare_config_updates_only_the_selected_agy_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            old, dest = Path(td) / "old", Path(td) / "candidate"
+            existing = config_values() | {
+                "AGY_PATH": "/root/.local/bin/agy",
+                "AGY_MODEL": "gemini-2.5-pro",
+                "AGY_SKIP_PERMISSIONS": "false",
+            }
+            old.write_text("\n".join(f"{key}={value}" for key, value in existing.items()))
+            dest.touch()
+            args = ["manage.py", "prepare-config", "--old", str(old), "--output", str(dest),
+                    "--agy-path", "/opt/google/agy"]
+            with patch("sys.argv", args), patch("builtins.input") as prompt, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(), 0)
+                prompt.assert_not_called()
+            saved = parse_env(dest.read_text())
+            self.assertEqual({key: saved[key] for key in existing},
+                             existing | {"AGY_PATH": "/opt/google/agy"})
+
     def test_reconfigure_explicitly_prompts_and_changes_only_requested_values(self):
         with tempfile.TemporaryDirectory() as temp:
             old, dest = Path(temp) / "old", Path(temp) / "candidate"
@@ -568,11 +634,13 @@ report_service_state
             (base / "unit").write_text("new unit")
             (base / "backup/config.env").write_text("old config")
             (base / "backup/service").write_text("old unit")
+            (base / "backup/managed-agy-path").write_text("/root/.local/bin/agy\n")
             code = r'''
 source "$1"
 APP="$2/app"; CONFIG="$2/config"; UNIT="$2/unit"; BACKUP="$2/backup"
 OLD_TARGET="$2/old"; LEGACY=""
 SWITCHED=1; CONFIG_CHANGED=1; UNIT_CHANGED=1; OLD_ACTIVE=1; OLD_ENABLED=1
+AGY_MARKER_CHANGED=1; AGY_MANAGED_MARKER="$2/managed-agy-path"
 systemctl() { return 0; }
 rollback
 '''
@@ -581,6 +649,7 @@ rollback
             self.assertEqual((base / "app").resolve(), base / "old")
             self.assertEqual((base / "config").read_text(), "old config")
             self.assertEqual((base / "unit").read_text(), "old unit")
+            self.assertEqual((base / "managed-agy-path").read_text(), "/root/.local/bin/agy\n")
 
     def test_commit_record_and_rollback_preserve_previous_or_missing_version(self):
         for has_previous in (True, False):
@@ -822,208 +891,70 @@ class SmokeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AuthLoginTests(unittest.TestCase):
-    def test_auth_login_when_already_authorized(self):
+    def test_official_terminal_login(self):
         with tempfile.TemporaryDirectory() as td:
-            mock_agy = Path(td) / "mock_agy"
-            mock_agy.write_text("#!/bin/bash\necho 'AGY ready.'\nexit 0\n")
-            mock_agy.chmod(0o755)
-            buf = io.StringIO()
-            with patch("sys.stdout", buf):
-                rc = auth_login(mock_agy, Path(td), Path(td), timeout=5)
-            self.assertEqual(rc, 0)
-            self.assertIn("无需重新登录", buf.getvalue())
+            home = Path(td)
+            agy = home / "agy"
+            agy.touch(mode=0o700)
+            with patch("sys.stdin.isatty", return_value=True), \
+                 patch("sys.stdout.isatty", return_value=True), patch("builtins.print"), \
+                 patch("manage.subprocess.run", side_effect=[
+                     subprocess.CompletedProcess([], 0, b"  --login   Sign in"),
+                     subprocess.CompletedProcess([], 0),
+                 ]) as run:
+                self.assertEqual(auth_login(agy, home, home), 0)
 
-    def test_auth_login_interactive_flow_success(self):
+            probe, login = run.call_args_list
+            self.assertEqual(probe.args[0], [str(agy), "acp", "--help"])
+            self.assertEqual(probe.kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(login.args[0], [str(agy), "acp", "--login"])
+            self.assertEqual(login.kwargs["cwd"], home)
+            self.assertEqual(login.kwargs["env"]["HOME"], td)
+            self.assertNotIn("stdin", login.kwargs)
+            self.assertNotIn("stdout", login.kwargs)
+
+    def test_login_uses_official_interactive_cli_when_acp_login_is_unavailable(self):
         with tempfile.TemporaryDirectory() as td:
-            mock_agy = Path(td) / "mock_agy"
-            script = r'''#!/bin/bash
-echo "Authentication required. Please visit the URL to log in:"
-echo "  https://accounts.google.com/o/oauth2/auth?test=1"
-echo "Waiting for authentication (timeout 60s)..."
-echo "Or, paste the authorization code here and press Enter:"
-read -r code
-if [[ "$code" == "good_code" ]]; then
-  echo "AGY ready."
-  exit 0
-else
-  echo 'Error: authentication failed: token exchange failed: oauth2: "invalid_grant"' >&2
-  exit 1
-fi
-'''
-            mock_agy.write_text(script)
-            mock_agy.chmod(0o755)
-            buf = io.StringIO()
-            with patch("sys.stdout", buf), patch("builtins.input", return_value="good_code"):
-                rc = auth_login(mock_agy, Path(td), Path(td), timeout=5)
-            self.assertEqual(rc, 0)
-            out = buf.getvalue()
-            self.assertIn("Google 账号授权成功", out)
-            self.assertIn("https://accounts.google.com/o/oauth2/auth?test=1", out)
-            self.assertIn("正在等待授权", out)
+            home = Path(td)
+            agy = home / "agy"
+            agy.touch(mode=0o700)
+            for help_result in (
+                subprocess.CompletedProcess([], 0, b"generic agy help"),
+                subprocess.CompletedProcess([], 2, b"unknown command"),
+                subprocess.TimeoutExpired([str(agy), "acp", "--help"], 10),
+            ):
+                with self.subTest(help_result=help_result), \
+                     patch("sys.stdin.isatty", return_value=True), \
+                     patch("sys.stdout.isatty", return_value=True), patch("builtins.print"), \
+                     patch("manage.subprocess.run", side_effect=[
+                         help_result, subprocess.CompletedProcess([], 1),
+                     ]) as run:
+                    self.assertEqual(auth_login(agy, home, home), 1)
+                    self.assertEqual(run.call_args.args[0], [str(agy)])
 
-    def test_auth_login_invalid_grant(self):
+    def test_login_requires_a_terminal(self):
+        with patch("sys.stdin.isatty", return_value=False), \
+             patch("manage.subprocess.run") as run:
+            with self.assertRaisesRegex(ConfigError, "交互式 SSH"):
+                auth_login(Path("/agy"), Path("/root"), Path("/root"))
+            run.assert_not_called()
+
+    def test_login_dispatch_preserves_configured_paths(self):
         with tempfile.TemporaryDirectory() as td:
-            mock_agy = Path(td) / "mock_agy"
-            script = r'''#!/bin/bash
-echo "Authentication required. Please visit the URL to log in:"
-echo "  https://accounts.google.com/o/oauth2/auth?test=1"
-echo "Waiting for authentication (timeout 60s)..."
-echo "Or, paste the authorization code here and press Enter:"
-read -r code
-echo 'Error: authentication failed: token exchange failed: oauth2: "invalid_grant"' >&2
-exit 1
-'''
-            mock_agy.write_text(script)
-            mock_agy.chmod(0o755)
-            buf_out = io.StringIO()
-            buf_err = io.StringIO()
-            with patch("sys.stdout", buf_out), patch("sys.stderr", buf_err), \
-                 patch("builtins.input", return_value="bad_code"):
-                rc = auth_login(mock_agy, Path(td), Path(td), timeout=5)
-            self.assertEqual(rc, 1)
-            self.assertIn("授权码无效或格式不正确", buf_err.getvalue())
-
-    def test_auth_login_user_cancel(self):
-        with tempfile.TemporaryDirectory() as td:
-            mock_agy = Path(td) / "mock_agy"
-            script = r'''#!/bin/bash
-echo "Authentication required. Please visit the URL to log in:"
-echo "  https://accounts.google.com/o/oauth2/auth?test=1"
-echo "Or, paste the authorization code here and press Enter:"
-sleep 10
-'''
-            mock_agy.write_text(script)
-            mock_agy.chmod(0o755)
-            buf = io.StringIO()
-            with patch("sys.stdout", buf), patch("builtins.input", side_effect=KeyboardInterrupt):
-                rc = auth_login(mock_agy, Path(td), Path(td), timeout=5)
-            self.assertEqual(rc, 20)
-            self.assertIn("已取消授权流程", buf.getvalue())
-
-    def test_auth_login_missing_executable(self):
-        with tempfile.TemporaryDirectory() as td:
-            mock_agy = Path(td) / "nonexistent"
-            buf_err = io.StringIO()
-            with patch("sys.stderr", buf_err):
-                rc = auth_login(mock_agy, Path(td), Path(td), timeout=5)
-            self.assertEqual(rc, 1)
-            self.assertIn("执行文件不存在", buf_err.getvalue())
-
-    def test_auth_login_cli_dispatch(self):
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-            mock_agy = base / "mock_agy"
-            mock_agy.write_text("#!/bin/bash\necho 'AGY ready.'\nexit 0\n")
-            mock_agy.chmod(0o755)
-
-            # Test dispatch with --config
-            dest = base / "candidate"
-            dest.write_text("\n".join(f"{k}={v}" for k, v in (config_values() | {
-                "AGY_PATH": str(mock_agy),
-                "AGY_HOME": str(base),
-                "AGY_WORKSPACE": str(base),
-                "STATE_DIR": "/var/lib/agy-telegram-remote",
+            home = Path(td)
+            agy = home / "agy"
+            config = home / "candidate"
+            config.write_text("\n".join(f"{key}={value}" for key, value in (config_values() | {
+                "AGY_PATH": str(agy),
+                "AGY_HOME": td,
+                "AGY_WORKSPACE": td,
             }).items()))
-            argv_config = ["manage.py", "auth-login", "--config", str(dest)]
-            with patch("sys.argv", argv_config), contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(main(), 0)
-
-            # Test dispatch with explicit flags
-            argv_flags = ["manage.py", "auth-login", "--agy", str(mock_agy),
-                          "--home", str(base), "--workspace", str(base)]
-            with patch("sys.argv", argv_flags), contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(main(), 0)
-
-    def test_auth_login_child_closed_before_write(self):
-        with tempfile.TemporaryDirectory() as td:
-            mock_agy = Path(td) / "mock_agy"
-            script = r'''#!/bin/bash
-echo "Authentication required. Please visit the URL to log in:"
-echo "Or, paste the authorization code here and press Enter:"
-exit 1
-'''
-            mock_agy.write_text(script)
-            mock_agy.chmod(0o755)
-            buf_out = io.StringIO()
-            buf_err = io.StringIO()
-            import time
-            def fake_input(prompt):
-                time.sleep(0.05)
-                return "some_code"
-            with patch("sys.stdout", buf_out), patch("sys.stderr", buf_err), \
-                 patch("builtins.input", side_effect=fake_input):
-                rc = auth_login(mock_agy, Path(td), Path(td), timeout=5)
-            self.assertEqual(rc, 1)
-            self.assertIn("授权会话已结束，请重新开始", buf_err.getvalue())
-            self.assertNotIn("正在验证授权码", buf_out.getvalue())
-
-    def test_auth_login_write_oserror_fails_cleanly(self):
-        with tempfile.TemporaryDirectory() as td:
-            mock_agy = Path(td) / "mock_agy"
-            script = r'''#!/bin/bash
-echo "Or, paste the authorization code here and press Enter:"
-sleep 10
-'''
-            mock_agy.write_text(script)
-            mock_agy.chmod(0o755)
-            buf_out = io.StringIO()
-            buf_err = io.StringIO()
-            with patch("sys.stdout", buf_out), patch("sys.stderr", buf_err), \
-                 patch("builtins.input", return_value="some_code"), \
-                 patch("os.write", side_effect=OSError(5, "Input/output error")):
-                rc = auth_login(mock_agy, Path(td), Path(td), timeout=5)
-            self.assertEqual(rc, 1)
-            self.assertIn("授权会话已结束，请重新开始", buf_err.getvalue())
-            self.assertNotIn("正在验证授权码", buf_out.getvalue())
-
-    def test_auth_login_slow_token_exchange(self):
-        with tempfile.TemporaryDirectory() as td:
-            mock_agy = Path(td) / "mock_agy"
-            script = r'''#!/bin/bash
-echo "Authentication required. Please visit the URL to log in:"
-echo "Or, paste the authorization code here and press Enter:"
-read -r code
-sleep 1
-if [[ "$code" == "valid_code" ]]; then
-  echo "AGY ready."
-  exit 0
-fi
-exit 1
-'''
-            mock_agy.write_text(script)
-            mock_agy.chmod(0o755)
-            buf = io.StringIO()
-            with patch("sys.stdout", buf), patch("builtins.input", return_value="valid_code"):
-                rc = auth_login(mock_agy, Path(td), Path(td), timeout=5, exchange_timeout=10)
-            self.assertEqual(rc, 0)
-            self.assertIn("Google 账号授权成功", buf.getvalue())
-
-    def test_auth_login_unknown_error_redacted_and_bounded(self):
-        with tempfile.TemporaryDirectory() as td:
-            mock_agy = Path(td) / "mock_agy"
-            secret_code = "4/0Abc1234567890XYZ_SuperSecretAuthCode"
-            secret_token = "ya29.a0AfH6SMD_TokenXYZSecret123"
-            script = f'''#!/bin/bash
-echo "Authentication required. Please visit the URL to log in:"
-echo "Or, paste the authorization code here and press Enter:"
-read -r code
-echo "Internal CLI dump: code={secret_code} token={secret_token} unexpected_err_code_xyz" >&2
-exit 42
-'''
-            mock_agy.write_text(script)
-            mock_agy.chmod(0o755)
-            buf_out = io.StringIO()
-            buf_err = io.StringIO()
-            with patch("sys.stdout", buf_out), patch("sys.stderr", buf_err), \
-                 patch("builtins.input", return_value=secret_code):
-                rc = auth_login(mock_agy, Path(td), Path(td), timeout=5)
-            self.assertEqual(rc, 1)
-            err = buf_err.getvalue()
-            self.assertNotIn(secret_code, err)
-            self.assertNotIn(secret_token, err)
-            self.assertIn("[REDACTED_CODE]", err)
-            self.assertIn("[REDACTED_TOKEN]", err)
-            self.assertIn("unexpected_err_code_xyz", err)
+            for flags in (["--config", str(config)],
+                          ["--agy", str(agy), "--home", td, "--workspace", td]):
+                with self.subTest(flags=flags), patch("sys.argv", ["manage.py", "auth-login", *flags]), \
+                     patch("manage.auth_login", return_value=0) as launch:
+                    self.assertEqual(main(), 0)
+                    launch.assert_called_once_with(agy, home, home)
 
     def test_oauth_environment_preserves_ssh_and_proxy_but_strips_secrets(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1057,22 +988,4 @@ exit 42
             self.assertNotIn("SSH_AUTH_SOCK", env)
             self.assertNotIn("AWS_ACCESS_KEY_ID", env)
             self.assertNotIn("OPENAI_API_KEY", env)
-
-    def test_auth_login_timeout_terminates_process_group(self):
-        with tempfile.TemporaryDirectory() as td:
-            mock_agy = Path(td) / "mock_agy"
-            script = r'''#!/bin/bash
-echo "Authentication required. Please visit the URL to log in:"
-echo "Or, paste the authorization code here and press Enter:"
-read -r code
-sleep 30
-'''
-            mock_agy.write_text(script)
-            mock_agy.chmod(0o755)
-            buf_err = io.StringIO()
-            with patch("sys.stdout", io.StringIO()), patch("sys.stderr", buf_err), \
-                 patch("builtins.input", return_value="slow_code"):
-                rc = auth_login(mock_agy, Path(td), Path(td), timeout=5, exchange_timeout=0.3)
-            self.assertEqual(rc, 1)
-            self.assertIn("超时", buf_err.getvalue())
 

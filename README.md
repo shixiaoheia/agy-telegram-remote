@@ -31,33 +31,66 @@
 - 使用 `/queue` 管理等待中的文字任务；服务重启后，已保存的队列需要发起者确认才能继续。
 - 在安装时配置代理节点，或稍后从一键脚本菜单添加、更换节点。
 
+## 服务器配置
+
+Telegram 服务需要 **64 位 Debian 12+ 或 Ubuntu 22.04+、x86-64 或 ARM64、运行中的 systemd、Python 3.10+ 和 root 或 sudo 权限**。官方 CLI 提供这两种架构的 Linux 安装包。项目需要支持 `stream-json` 输入和输出的 `agy`，项目文档记录的最低版本为 1.1.15。Windows、macOS 或旧设备可以通过 Telegram 使用部署在兼容 VPS 上的 Bot。 [Google CLI 安装](https://antigravity.google/docs/getting-started/?tab=cli) · [无界面接口](https://antigravity.google/docs/cli/headless/)
+
+| 组件与测量场景 | Linux x86-64 | Linux ARM64 |
+| --- | ---: | ---: |
+| Bot 空闲长轮询常驻内存 | 约 34 MiB | 约 33 MiB |
+| Bot 项目文件，每个版本 | 约 1 MiB | 约 1 MiB |
+| 官方 `agy` 1.5.25 无界面冷启动峰值内存 | 约 231–234 MiB | 约 224–229 MiB |
+| 官方 `agy` 1.5.25 下载包 / 解压后的程序 | 约 104 / 304 MiB | 约 95 / 285 MiB |
+
+以上数据来自 Ubuntu 24.04、Python 3.12 的隔离测量。Bot 使用模拟 Telegram 长轮询，CLI 使用空的用户目录启动并运行到授权检查。两种安装方式使用同一个 Bot 和同一个官方 CLI。实际任务的内存随会话长度、附件和所调用的工具变化。磁盘还需容纳系统依赖、CLI 缓存、工作区、日志、旧版本和回退备份。选装的代理也有额外开销。 [双架构测量](https://github.com/shixiaoheia/agy-telegram-remote/actions/runs/47529931804) · [复测与插件验证](https://github.com/shixiaoheia/agy-telegram-remote/actions/runs/47530640767)
+
+| 用途 | 建议起步配置 | 安装前可用磁盘 |
+| --- | --- | --- |
+| 单独使用官方 CLI，轻量文本任务 | 1 vCPU、1 GiB RAM | 至少 1 GiB |
+| Bot + 官方 CLI，轻量文本任务 | 1 vCPU、1 GiB RAM | 至少 2 GiB |
+| Bot + 官方 CLI，日常带附件或工具 | 2 vCPU、2 GiB RAM | 建议 5 GiB 以上 |
+
+这些是项目给整机的起步建议。编译、大仓库、浏览器及长期存档按工作负载增加预算。低配 VPS 优先用无界面 CLI。
+
 ## 安装前准备
 
-你需要：
+准备自己的 Telegram 数字 ID 和一个 Bot Token。在 [@BotFather](https://t.me/BotFather) 发送 `/newbot` 创建机器人。VPS 需要能访问 GitHub、Telegram 和 Google。Google 登录和模型使用取决于账号、地区和额度，个人账号额度由本人使用。 [Google 常见问题](https://antigravity.google/docs/faq/) · [Google 使用条款](https://antigravity.google/terms/)
 
-1. 一台 Debian 12+ 或 Ubuntu 22.04+ 的 VPS，并能用 root 登录。
-2. 一个 Telegram Bot Token：在 Telegram 找 [@BotFather](https://t.me/BotFather)，发送 `/newbot`，按提示创建机器人并复制 Token。
-3. 你的 Telegram 数字 ID。可通过可信的 Telegram ID 查询机器人取得；不要填写用户名。
+## 安装方式
 
-首次安装时，脚本会引导你完成 Google `agy` 授权。
+### 方式一 · 先装 Google 官方 Harness（推荐）
 
-Antigravity 有地区与账号资格限制，例如美国、日本、新加坡在 [Google 官方支持名单](https://antigravity.google/docs/faq)中，香港目前未列入。名单可能变化；网络出口可用不代表账号具备使用资格。
+在 VPS 的交互式 SSH 终端使用运行机器人的 root 账户。按 [Google 官方步骤](https://antigravity.google/docs/getting-started/?tab=cli) 安装 `agy`，已装过的可以直接接入。
 
-## 一键安装
+```bash
+curl -fsSL https://antigravity.google/cli/install.sh -o google-agy-install.sh && bash google-agy-install.sh
+```
 
-登录服务器后，复制整段命令执行：
+官方 CLI 可以独立使用。需要从 Telegram 发任务时，再用下面的命令安装 Bot。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/shixiaoheia/agy-telegram-remote/main/install.sh -o install.sh && bash install.sh --use-existing-agy
+```
+
+默认复用保存的路径，首次安装通常是 `/root/.local/bin/agy`。如用 Google 安装器装到了其他 root 管理的目录，可运行 `bash install.sh --agy-path /绝对路径/agy`。已有有效的 Google 登录会复用。采用此方式后，项目的彻底卸载会保留独立的 CLI 与 Google 登录资料。
+
+如果你的 `agy` 支持插件，也可以用下面的命令添加本项目的安装向导。
+
+```bash
+agy plugin install https://github.com/shixiaoheia/agy-telegram-remote
+```
+
+打开 `agy` 后输入 `/setup-telegram-remote`。向导给出 SSH 安装步骤，Telegram 服务由同一个 `install.sh` 部署。 [Google 插件安装](https://antigravity.google/docs/marketplace/?tab=cli#install-from-your-shell-agy-plugin)
+
+### 方式二 · 项目一键安装
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shixiaoheia/agy-telegram-remote/main/install.sh -o install.sh && bash install.sh
 ```
 
-首次安装时先询问是否配置代理节点，然后依次询问：
+全新安装选 `1`，脚本会在需要时安装官方 `agy`。已有安装选 `2` 更新，已有官方 CLI 时可选 `6` 接入。首次安装先询问代理，再提示输入 Bot Token 和 Telegram 数字 ID。Token 默认隐藏，错误格式可以当场重输，安装器会验证 Telegram 身份。
 
-1. Telegram Bot Token；
-2. 允许使用机器人的 Telegram 数字 ID；
-3. Google `agy` 授权（仅首次或授权失效时需要）。
-
-菜单会根据是否检测到已有安装推荐安装或更新。首次安装选择 `1`；输入 Token 前可选择是否隐藏，直接回车默认隐藏，选择显示时内容会出现在终端中。Token 与数字 ID 格式不正确时可直接重新输入。格式正确不代表 Token 已通过 Telegram 联网验证。看到“安装成功”后，打开机器人私聊，发送 `/start`，再发送 `/model` 选一个模型就可以开始了。
+两种方式都通过 [Google 官方终端登录](https://antigravity.google/docs/install/?tab=cli#remote-ssh-oauth-flow) 完成首次授权或重新授权。按 CLI 提示在浏览器登录，再回到 SSH 终端。进入 `agy` 聊天界面时，登录完成后输入 `/exit` 返回安装向导。看到“安装成功”后，打开 Bot 私聊发送 `/start`，再发送 `/model`。
 
 ### 使用或更换代理节点
 

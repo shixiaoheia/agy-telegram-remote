@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import getpass
 import os
-import re
-import signal
 import subprocess
 import sys
 import time
@@ -125,6 +122,8 @@ def prepare_config(args: argparse.Namespace) -> int:
         print("自动保留已有白名单。")
     home = getattr(args, "home", "/root") or "/root"
     values = merged_config(old, token, ids, home, args.enable_auto)
+    if getattr(args, "agy_path", None) is not None:
+        values["AGY_PATH"] = args.agy_path
     if getattr(args, "host_access", None) is not None:
         values["AGY_HOST_ACCESS"] = args.host_access
     if getattr(args, "write_paths", None) is not None:
@@ -204,251 +203,42 @@ async def check_token(settings: Settings) -> int:
     return 0
 
 
-def highlight_url(url: str) -> str:
-    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
-        return url
-    return f"\033[1;36m{url}\033[0m"
-
-
 def oauth_environment(home: Path, inherited: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Provide a minimal, sanitized environment for agy OAuth login."""
+    """Keep proxy and SSH settings while leaving credentials with agy."""
     inherited = os.environ if inherited is None else inherited
     env = child_environment(home, inherited)
     env.pop("NO_COLOR", None)
-    env["PATH"] = f"{env['PATH']}:{inherited.get('PATH', '')}"
     env["TERM"] = inherited.get("TERM", "xterm-256color")
     env["LANG"] = inherited.get("LANG", "C.UTF-8")
-    # Retain locale/time and SSH context (excluding SSH_AUTH_SOCK) for CLI detection.
     for key in ("LC_ALL", "LC_CTYPE", "TMPDIR", "TZ", "SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"):
         if key in inherited:
             env[key] = inherited[key]
     return env
 
 
-def kill_process_group(proc: subprocess.Popen, timeout: float = 3.0) -> None:
-    """Terminate the process and its child process group safely."""
-    pgid = None
-    with contextlib.suppress(ProcessLookupError, OSError):
-        pgid = os.getpgid(proc.pid)
-    for sig, wait in ((signal.SIGTERM, timeout), (signal.SIGKILL, 2.0)):
-        with contextlib.suppress(ProcessLookupError, OSError):
-            if pgid is not None:
-                os.killpg(pgid, sig)
-            elif sig == signal.SIGTERM:
-                proc.terminate()
-            else:
-                proc.kill()
-        try:
-            proc.wait(timeout=wait)
-            return
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-
-
-def redact_auth_data(text: str, code: str = "") -> str:
-    """Ensure authorization codes, bearer tokens and secret parameters never leak."""
-    if code and len(code) >= 3:
-        text = text.replace(code, "[REDACTED_CODE]")
-    text = re.sub(r'4/[0-9A-Za-z_-]{20,}', '[REDACTED_CODE]', text)
-    text = re.sub(r'ya29\.[0-9A-Za-z_-]+', '[REDACTED_TOKEN]', text)
-    text = re.sub(r'(code=)[^&\s]+', r'\1[REDACTED_CODE]', text)
-    return text
-
-
-def classify_auth_error(raw_output: str, exit_code: int, code: str = "") -> str:
-    """Categorize OAuth failures and return a clean, user-friendly diagnostic message."""
-    clean = redact_auth_data(raw_output, code=code)
-    low = clean.lower()
-    if any(k in low for k in ("invalid_grant", "malformed", "invalid code", "unauthorized_client", "expired")):
-        return "授权失败：授权码无效或格式不正确，请确保完整复制网页上的最新授权码。"
-    if any(k in low for k in ("timeout", "timed out", "deadline", "context canceled")):
-        return "授权失败：与 Google 认证服务器通信超时，请检查网络后重试。"
-    if any(k in low for k in ("not eligible", "location", "unsupported region", "country", "geographic")):
-        return "地区或资格受限：当前 IP 或账号所在地区暂不支持 Antigravity 服务。"
-    if any(k in low for k in ("network", "connection", "dns", "reset by peer", "broken pipe", "eof", "dial tcp", "no route to host", "certificate", "ssl", "tls")):
-        return "授权失败：网络连接失败，无法与 Google 认证服务器建立通信，请检查服务器网络或代理配置。"
-    if any(k in low for k in ("unknown flag", "unexpected argument", "syntax error", "panic:", "protocol")):
-        return "CLI 协议或参数异常：Google CLI 输出格式变化或未在预期步骤完成换票。"
-
-    lines = [line.strip().replace("\r", "") for line in clean.splitlines() if line.strip()]
-    diag_lines = [
-        l for l in lines
-        if not any(p in l.lower() for p in ("authentication required", "waiting for", "paste the authorization", "agy ready"))
-    ]
-    detail = f"（{diag_lines[-1][:100]}）" if diag_lines else f"（退出代码 {exit_code}）"
-    return f"Google 账号授权未成功完成{detail}，请重试。"
-
-
-def auth_login(agy: Path, home: Path, workspace: Path,
-               timeout: float = 180.0, exchange_timeout: float = 90.0) -> int:
-    try:
-        import pty
-        import select
-        import subprocess
-    except ImportError:
-        print("❌ 错误：当前系统缺少 pty 伪终端支持。", file=sys.stderr)
-        return 1
-
+def auth_login(agy: Path, home: Path, workspace: Path) -> int:
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ConfigError("请在交互式 SSH 终端完成 Google 授权。")
     if not agy.is_file() or not os.access(agy, os.X_OK):
-        print(f"❌ 错误：agy 执行文件不存在或无执行权限：{agy}", file=sys.stderr)
-        return 1
-
-    cache_dir = home / ".gemini" / "antigravity-cli" / "cache"
-    try:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        onboarding = cache_dir / "onboarding.json"
-        if not onboarding.is_file():
-            onboarding.write_text(
-                '{\n  "consumerOnboardingComplete": true,\n  "enterpriseOnboardingComplete": true,\n  "onboardingComplete": true\n}\n',
-                encoding="utf-8",
-            )
-    except OSError:
-        pass
+        raise ConfigError("agy 不存在或不可执行。")
 
     env = oauth_environment(home)
-
-    master, slave = pty.openpty()
+    command = [str(agy)]
     try:
-        proc = subprocess.Popen(
-            [str(agy), "--print", "AGY ready."],
-            cwd=str(workspace),
-            env=env,
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
-            close_fds=True,
-            start_new_session=True,
+        acp_help = subprocess.run(
+            [*command, "acp", "--help"], cwd=workspace, env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=10, check=False,
         )
-    finally:
-        os.close(slave)
-
-    buffer = ""
-    auth_prompted = False
-    start_time = time.time()
-
-    while time.time() - start_time < timeout:
-        r, _, _ = select.select([master], [], [], 0.2)
-        if master in r:
-            try:
-                data = os.read(master, 4096)
-                if not data:
-                    break
-                buffer += data.decode("utf-8", errors="replace")
-                while "\n" in buffer:
-                    line, buffer = buffer.split("\n", 1)
-                    clean = line.strip().replace("\r", "")
-                    if not clean:
-                        continue
-                    low = clean.lower()
-                    if "authentication required" in low:
-                        print("\n🔐 需要进行 Google 账号授权，请在浏览器中打开下方网址登录：\n")
-                    elif clean.startswith("https://accounts.google.com/") or (
-                        "accounts.google.com" in clean and clean.startswith("https://")
-                    ):
-                        print(f"  {highlight_url(clean)}\n")
-                    elif "waiting for authentication" in low:
-                        print("⏳ 正在等待授权（有效时间约 60 秒）……")
-                    elif "paste the authorization code" in low:
-                        auth_prompted = True
-                        break
-                if auth_prompted:
-                    break
-            except OSError:
-                if "paste the authorization code" in buffer.lower():
-                    auth_prompted = True
-                break
-        if "paste the authorization code" in buffer.lower():
-            auth_prompted = True
-            buffer = ""
-            break
-        if proc.poll() is not None:
-            if "paste the authorization code" in buffer.lower():
-                auth_prompted = True
-            break
-
-    def close_master() -> None:
-        with contextlib.suppress(OSError):
-            os.close(master)
-
-    if auth_prompted:
-        try:
-            code = input("👉 请在此处粘贴浏览器显示的授权码并按回车：").strip()
-        except (KeyboardInterrupt, EOFError):
-            print("\n已取消授权流程。")
-            kill_process_group(proc)
-            close_master()
-            return 20
-
-        write_ok = proc.poll() is None
-        if write_ok:
-            try:
-                os.write(master, (code + "\n").encode("utf-8"))
-            except OSError:
-                write_ok = False
-
-        if not write_ok or proc.poll() is not None:
-            print("\n❌ 错误：授权会话已结束，请重新开始。", file=sys.stderr)
-            kill_process_group(proc)
-            close_master()
-            return 1
-
-        print("🔄 正在验证授权码并完成配置，请稍候……")
-
-        post_buf = ""
-        exchange_start = time.time()
-        timed_out = False
-        while time.time() - exchange_start < exchange_timeout:
-            if proc.poll() is not None:
-                break
-            r, _, _ = select.select([master], [], [], 0.2)
-            if master in r:
-                try:
-                    data = os.read(master, 4096)
-                    if not data:
-                        break
-                    post_buf += data.decode("utf-8", errors="replace")
-                except OSError:
-                    break
-        else:
-            if proc.poll() is None:
-                timed_out = True
-
-        close_master()
-
-        if timed_out:
-            kill_process_group(proc)
-            print(f"\n❌ 授权失败：等待换票认证超时（{int(exchange_timeout)} 秒），请检查网络连接后重试。", file=sys.stderr)
-            return 1
-
-        try:
-            rc = proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            kill_process_group(proc)
-            rc = 1
-
-        if rc == 0:
-            print("\n✅ Google 账号授权成功！")
-            return 0
-
-        err_msg = classify_auth_error(post_buf, rc, code=code)
-        print(f"\n❌ {err_msg}", file=sys.stderr)
-        return 1
-
-    close_master()
-
-    try:
-        rc = proc.wait(timeout=3.0)
     except subprocess.TimeoutExpired:
-        kill_process_group(proc)
-        rc = 1
+        pass
+    else:
+        if acp_help.returncode == 0 and b"--login" in acp_help.stdout:
+            command.extend(("acp", "--login"))
 
-    if rc == 0:
-        print("\n✅ 已检测到有效的 Google 账号授权，无需重新登录！")
-        return 0
-
-    err_msg = classify_auth_error(buffer, rc)
-    print(f"\n❌ {err_msg}", file=sys.stderr)
-    return 1
+    print("请在官方 agy 终端完成 Google 登录。若进入聊天界面，请在确认登录后输入 /exit 返回安装向导。",
+          flush=True)
+    return subprocess.run(command, cwd=workspace, env=env, check=False).returncode
 
 
 def main() -> int:
@@ -461,6 +251,7 @@ def main() -> int:
     prepare.add_argument("--reconfigure", action="store_true")
     prepare.add_argument("--enable-auto", action="store_true")
     prepare.add_argument("--write-paths", default=None)
+    prepare.add_argument("--agy-path", default=None)
     prepare.add_argument("--host-access", choices=("restricted", "full"), default=None)
     for command in ("fields", "smoke", "check-token", "unit", "check-local"):
         child = sub.add_parser(command)
@@ -474,8 +265,6 @@ def main() -> int:
     auth_cmd.add_argument("--agy", type=Path, default=None)
     auth_cmd.add_argument("--home", type=Path, default=None)
     auth_cmd.add_argument("--workspace", type=Path, default=None)
-    auth_cmd.add_argument("--timeout", type=float, default=180.0)
-    auth_cmd.add_argument("--exchange-timeout", type=float, default=90.0)
     ready = sub.add_parser("check-ready")
     ready.add_argument("--file", type=Path, required=True)
     ready.add_argument("--pid", type=int, required=True)
@@ -510,8 +299,7 @@ def main() -> int:
                 home_path = args.home or Path(os.environ.get("HOME", "/root"))
                 agy_path = args.agy or (home_path / ".local" / "bin" / "agy")
                 work_path = args.workspace or home_path
-            return auth_login(agy_path, home_path, work_path,
-                              timeout=args.timeout, exchange_timeout=args.exchange_timeout)
+            return auth_login(agy_path, home_path, work_path)
         settings = Settings.load(args.config)
         if args.command == "fields":
             print(settings.home)

@@ -10,23 +10,66 @@ Control the Google Antigravity CLI (`agy`) in a private Telegram chat on your VP
 
 This release adds account-based dynamic model discovery and owner-only `/update` from Telegram. Existing installations need one VPS update with the new installer before remote updates are available.
 
-## Requirements
+## Server requirements
 
-- A Debian 12+ or Ubuntu 22.04+ VPS with root access and systemd.
-- A Telegram bot token from [BotFather](https://t.me/BotFather) and your numeric Telegram user ID.
-- A Google account eligible to use Antigravity. Server location, network exit, account eligibility, model availability, and quota can all affect access. Check the [official FAQ](https://antigravity.google/docs/faq/).
+The Telegram service requires **64-bit Debian 12+ or Ubuntu 22.04+, x86-64 or ARM64, a running systemd, Python 3.10+, and root or sudo access**. Google provides CLI builds for both Linux architectures. The project requires `agy` with `stream-json` input and output, supported from version 1.1.15. Use Telegram from your phone, laptop, or an older computer while the bot runs on a supported VPS. [Google CLI installation](https://antigravity.google/docs/getting-started/?tab=cli) · [Headless interface](https://antigravity.google/docs/cli/headless/)
+
+| Component and measurement | Linux x86-64 | Linux ARM64 |
+| --- | ---: | ---: |
+| Idle bot RAM while long polling | About 34 MiB | About 33 MiB |
+| Bot project files per version | About 1 MiB | About 1 MiB |
+| Official `agy` 1.5.25 peak RAM at headless cold start | About 231–234 MiB | About 224–229 MiB |
+| Official `agy` 1.5.25 download / extracted binary | About 104 / 304 MiB | About 95 / 285 MiB |
+
+Measurements used Ubuntu 24.04 and Python 3.12. The bot polled a simulated Telegram API, and the CLI started with an empty home and ran up to its sign-in check. Both installation options run the same bot and official CLI. Active tasks use memory for their context, attachments, and tools. Allow extra disk for system packages, CLI caches, the workspace, logs, old releases, and backups. A managed proxy adds its own overhead. [Measurements for both architectures](https://github.com/shixiaoheia/agy-telegram-remote/actions/runs/47529931804) · [Repeat measurements and plugin validation](https://github.com/shixiaoheia/agy-telegram-remote/actions/runs/47530640767)
+
+| Use | Suggested starting configuration | Free disk before setup |
+| --- | --- | --- |
+| Official CLI alone for light text tasks | 1 vCPU, 1 GiB RAM | At least 1 GiB |
+| Bot + official CLI for light text tasks | 1 vCPU, 1 GiB RAM | At least 2 GiB |
+| Bot + official CLI with regular attachments or tool use | 2 vCPU, 2 GiB RAM | 5 GiB or more |
+
+These are project recommendations for the whole VPS. Budget more for builds, large repositories, browsers, and longer retention. Use the headless CLI on small instances.
+
+## Before installation
+
+Get a bot token from [BotFather](https://t.me/BotFather) and your numeric Telegram ID. Your VPS needs access to GitHub, Telegram, and Google. Antigravity access depends on the account, region, and quota. Individual Google entitlements are for the account holder. [Google FAQ](https://antigravity.google/docs/faq/) · [Google Terms of Service](https://antigravity.google/terms/)
 
 ## Installation
 
-Connect to the server over SSH and run:
+### Start with the official Google Harness (recommended)
+
+Use the root account in an interactive SSH terminal on the VPS. Follow [Google's CLI installation steps](https://antigravity.google/docs/getting-started/?tab=cli) or use the official `agy` you already installed there.
+
+```bash
+curl -fsSL https://antigravity.google/cli/install.sh -o google-agy-install.sh && bash google-agy-install.sh
+```
+
+The official CLI can run on its own. When you want to send tasks through Telegram, use the following command to set up the bot.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/shixiaoheia/agy-telegram-remote/main/install.sh -o install.sh && bash install.sh --use-existing-agy
+```
+
+This uses the saved CLI path, usually `/root/.local/bin/agy` for a new installation. For a different root-controlled location, run `bash install.sh --agy-path /absolute/path/to/agy`. The installer reuses an active Google sign-in where available. A full project uninstall preserves the independent CLI and its login data.
+
+If your CLI supports plugins, you can add the project's setup guide to Antigravity.
+
+```bash
+agy plugin install https://github.com/shixiaoheia/agy-telegram-remote
+```
+
+Open `agy` and enter `/setup-telegram-remote`. The guide provides SSH setup steps, and the same `install.sh` deploys the persistent Telegram service. [Google plugin installation](https://antigravity.google/docs/marketplace/?tab=cli#install-from-your-shell-agy-plugin)
+
+### Use the project's one-step installer
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shixiaoheia/agy-telegram-remote/main/install.sh -o install.sh && bash install.sh
 ```
 
-The installer is in Chinese. Select `1` to install. It asks whether to configure a proxy, then requests the bot token and allowed Telegram ID, and guides you through Google authorization when needed. You can choose whether the token is hidden during input. After installation, send `/start` in a private chat with the bot.
+The installer uses Chinese prompts. Select `1` for a new installation, which installs official `agy` if needed. Select `2` to upgrade while keeping your settings, `3` to review removal, `4` to change a proxy, `5` to diagnose the service, `6` to connect an existing official CLI, or `0` to exit.
 
-The same command opens the management menu. Select `2` to update while preserving existing settings, `3` to review and confirm complete removal, `4` to add or replace a proxy node, `5` to diagnose service status, or `0` to exit. Review the removal scope carefully: the workspace and independently installed agy credentials are preserved.
+For a new installation the installer asks about a proxy, then requests the Bot Token and numeric Telegram ID. Token input is hidden by default. When Google sign-in is needed, follow the [official terminal flow](https://antigravity.google/docs/install/?tab=cli#remote-ssh-oauth-flow). If it opens the interactive chat, enter `/exit` after signing in to return to the installer. Once the service is ready, send `/start` and then `/model` in a private chat with the bot.
 
 ## Proxy nodes
 
