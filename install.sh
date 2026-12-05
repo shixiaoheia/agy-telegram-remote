@@ -30,6 +30,8 @@ WRITE_PATHS=
 WRITE_PATHS_SET=0
 REAUTH=0
 RECONFIGURE=0
+USE_EXISTING_AGY=0
+AGY_PATH_OVERRIDE=
 MODE=menu
 PURGE=0
 NEW_PROXY=0
@@ -39,6 +41,7 @@ SWITCHED=0
 CONFIG_CHANGED=0
 UNIT_CHANGED=0
 COMMIT_CHANGED=0
+AGY_MARKER_CHANGED=0
 OLD_ACTIVE=0
 OLD_ENABLED=0
 OLD_TARGET=
@@ -59,6 +62,8 @@ usage() {
   bash install.sh --menu                  显示管理菜单（安装、更新、彻底卸载、退出）
   bash install.sh --reconfigure           安装/更新并重新询问 Token 与白名单
   bash install.sh --install               👑 极简 Root 模式安装/更新（直接以 root 运行）
+  bash install.sh --use-existing-agy      接入已安装的官方 agy，推荐给已装 agy 的用户
+  bash install.sh --agy-path /绝对路径/agy  接入指定位置的官方 agy
   bash install.sh --root                  👑 极简 Root 模式安装/更新（快捷别名）
   bash install.sh --enable-auto-approve    更新时明确启用自动审批（跳过权限确认弹窗）
   bash install.sh --full-host-access       启用完整主机 Root 权限与工具自动审批
@@ -91,17 +96,18 @@ choose_operation() {
     echo '  1) 安装或修复（沿用现有配置）'
     echo '  2) 更新到最新版本（推荐，保留现有配置）'
   else
-    echo '未检测到已有安装；首次使用请选择安装。'
-    echo '  1) 安装（推荐，首次配置）'
+    echo '未检测到已有安装。已有官方 agy 时推荐选 6，否则选 1。'
+    echo '  1) 项目一键安装（含官方 agy）'
     echo '  2) 更新（使用同一部署流程）'
   fi
   echo '  3) 彻底卸载（查看清理范围并确认）'
   echo '  4) 添加或更换代理节点'
   echo '  5) 检查机器人和代理状态'
+  echo '  6) 接入已安装的 Google 官方 agy（已装 agy 推荐）'
   echo '  0) 退出'
   echo
   while true; do
-    printf '请输入选项 [0/1/2/3/4/5]： '
+    printf '请输入选项 [0/1/2/3/4/5/6]： '
     if IFS= read -r choice; then
       case "$choice" in
         1) MODE=install; return 0 ;;
@@ -110,12 +116,13 @@ choose_operation() {
         3) MODE=uninstall; PURGE=1; return 0 ;;
         4) MODE=proxy; return 0 ;;
         5) MODE=diagnose; return 0 ;;
+        6) MODE=install; USE_EXISTING_AGY=1; return 0 ;;
         0)
           MODE="exit"
           echo '已退出，未开始任何安装或卸载操作。'
           return 0
           ;;
-        *) echo '请输入 1、2、3、4、5 或 0，然后回车。' ;;
+        *) echo '请输入 0 到 6 中的一项，然后回车。' ;;
       esac
     else
       rc=$?
@@ -193,6 +200,13 @@ supported_os() {
   esac
 }
 
+supported_arch() {
+  case "$1" in
+    x86_64|amd64|aarch64|arm64) [[ "$2" == 64 ]] ;;
+    *) return 1 ;;
+  esac
+}
+
 root_dir() {
   local path="$1" mode="${2:-0755}" group="${3:-root}"
   [[ ! -L "$path" ]] || fail "拒绝符号链接目录：$path"
@@ -240,6 +254,7 @@ as_user() {
     HOME="$APP_HOME" USER="root" LOGNAME="root" \
     PATH="$APP_HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 \
     TERM="${TERM:-xterm-256color}" \
+    SSH_CONNECTION="${SSH_CONNECTION-}" SSH_CLIENT="${SSH_CLIENT-}" SSH_TTY="${SSH_TTY-}" \
     HTTP_PROXY="${HTTP_PROXY-}" HTTPS_PROXY="${HTTPS_PROXY-}" ALL_PROXY="${ALL_PROXY-}" NO_PROXY="${NO_PROXY-}" \
     http_proxy="${http_proxy-}" https_proxy="${https_proxy-}" all_proxy="${all_proxy-}" no_proxy="${no_proxy-}" \
     "$@"
@@ -280,6 +295,13 @@ rollback() {
       cp -p -- "$BACKUP/current_commit" "$CONFIG_DIR/current_commit"
     else
       rm -f -- "$CONFIG_DIR/current_commit"
+    fi
+  fi
+  if [[ "$AGY_MARKER_CHANGED" == 1 ]]; then
+    if [[ -f "$BACKUP/managed-agy-path" ]]; then
+      cp -p -- "$BACKUP/managed-agy-path" "$AGY_MANAGED_MARKER"
+    else
+      rm -f -- "$AGY_MANAGED_MARKER"
     fi
   fi
   if [[ "$SWITCHED" == 1 ]]; then
@@ -363,7 +385,7 @@ install_update_unit() {
 validate_bot_update() {
   [[ "$EUID" == 0 && "$MODE" == install && "$REF" =~ ^[0-9a-f]{40}$ ]] \
     || fail '机器人更新必须由 root 使用固定提交执行。'
-  [[ "$REAUTH" == 0 && "$RECONFIGURE" == 0 && "$ENABLE_AUTO" == 0 && -z "$HOST_ACCESS" && "$WRITE_PATHS_SET" == 0 ]] \
+  [[ "$REAUTH" == 0 && "$RECONFIGURE" == 0 && "$ENABLE_AUTO" == 0 && -z "$HOST_ACCESS" && "$WRITE_PATHS_SET" == 0 && "$USE_EXISTING_AGY" == 0 ]] \
     || fail '机器人更新不能更改账号、权限或配置。'
   [[ -f "$CONFIG" && ! -L "$CONFIG" && -L "$APP" && -f "$UNIT" && ! -L "$UNIT" ]] \
     || fail '机器人更新需要完整的已有托管安装。'
@@ -590,6 +612,20 @@ needs_auth() {
   [[ "$1" -eq 10 || "$2" == 1 || "$3" == 1 ]]
 }
 
+check_existing_agy() {
+  local path="$1" owner perms
+  [[ -f "$path" && -x "$path" ]] || fail '找不到可以执行的官方 agy。请先安装到 root 账户，或用 --agy-path 指定绝对路径。'
+  while [[ "$path" != / ]]; do
+    [[ ! -L "$path" ]] || fail '接入的 agy 路径不能包含符号链接，请指定实际的官方二进制文件。'
+    owner="$(stat -c %u -- "$path")"
+    perms="$(stat -c %a -- "$path")"
+    [[ "$owner" == 0 ]] && (( (8#$perms & 0022) == 0 )) \
+      || fail '接入的 agy 及其目录必须由 root 管理，且仅 root 可写。'
+    path="${path%/*}"
+    path="${path:-/}"
+  done
+}
+
 validate_release_files() {
   local stage="$1" required
   for required in bot.py settings.py state_store.py telegram_api.py telegram_formatting.py agy_runner.py manage.py; do
@@ -740,6 +776,11 @@ main() {
       --menu) : ;;
       --reconfigure) RECONFIGURE=1; direct_install=1 ;;
       --install|--root) MODE=install; direct_install=1 ;;
+      --use-existing-agy) USE_EXISTING_AGY=1; direct_install=1 ;;
+      --agy-path)
+        [[ $# -ge 2 && "$2" == /* ]] || fail '--agy-path 需要官方 agy 的绝对路径。'
+        AGY_PATH_OVERRIDE="$2"; USE_EXISTING_AGY=1; direct_install=1; shift
+        ;;
       --enable-auto-approve) ENABLE_AUTO=1; direct_install=1 ;;
       --full-host-access) HOST_ACCESS=full; ENABLE_AUTO=1; direct_install=1 ;;
       --restricted-host-access) HOST_ACCESS=restricted; direct_install=1 ;;
@@ -769,6 +810,7 @@ main() {
     MODE=install
   fi
   [[ "$MODE" == uninstall || "$PURGE" == 0 ]] || fail '--purge 必须与 --uninstall 一起使用。'
+  [[ "$MODE" == install || "$USE_EXISTING_AGY" == 0 ]] || fail '接入官方 agy 仅用于安装或更新。'
   if [[ "$BOT_UPDATE" == 1 ]]; then
     validate_bot_update
   else
@@ -780,12 +822,11 @@ main() {
   [[ "$MODE" != exit ]] || return 0
   if [[ "$EUID" -ne 0 ]]; then
     command -v sudo >/dev/null || fail '请使用 root 或具备 sudo 权限的账户。'
-    if [[ "$PURGE" == 1 ]]; then
-      exec sudo /usr/bin/env SSH_CONNECTION="${SSH_CONNECTION-}" SSH_TTY="${SSH_TTY-}" \
-        /bin/bash "$0" "${original_args[@]}" "--purge" "--$MODE"
-    fi
-    exec sudo /usr/bin/env SSH_CONNECTION="${SSH_CONNECTION-}" SSH_TTY="${SSH_TTY-}" \
-      /bin/bash "$0" "${original_args[@]}" "--$MODE"
+    local selected_args=()
+    [[ "$PURGE" == 0 ]] || selected_args+=(--purge)
+    [[ "$USE_EXISTING_AGY" == 0 ]] || selected_args+=(--use-existing-agy)
+    exec sudo /usr/bin/env SSH_CONNECTION="${SSH_CONNECTION-}" SSH_CLIENT="${SSH_CLIENT-}" SSH_TTY="${SSH_TTY-}" \
+      /bin/bash "$0" "${original_args[@]}" "${selected_args[@]}" "--$MODE"
   fi
   [[ -r /etc/os-release ]] || fail '无法识别系统。'
   # Only the system-owned OS descriptor is sourced. Never source a .env file.
@@ -810,6 +851,7 @@ main() {
     diagnose
     return
   fi
+  supported_arch "$(uname -m)" "$(getconf LONG_BIT)" || fail 'Bot 和官方 agy 需要 64 位 x86-64 或 ARM64 Linux。'
 
   load_managed_proxy
   if [[ ! -e "$CONFIG" && ! -L "$APP" && ! -f "$APP/.env" && ! -f "$CONFIG_DIR/proxy.env" ]]; then
@@ -842,6 +884,8 @@ main() {
   [[ ! -L "$CONFIG" && ! -L "$UNIT" ]] || fail '配置或服务文件是符号链接。'
   [[ ! -L "$CONFIG_DIR/current_commit" && ( ! -e "$CONFIG_DIR/current_commit" || -f "$CONFIG_DIR/current_commit" ) ]] \
     || fail '版本记录文件类型异常。'
+  [[ ! -L "$AGY_MANAGED_MARKER" && ( ! -e "$AGY_MANAGED_MARKER" || -f "$AGY_MANAGED_MARKER" ) ]] \
+    || fail 'agy 安装来源记录的文件类型异常。'
   if [[ -L "$APP" ]]; then
     OLD_TARGET="$(readlink -f -- "$APP")"
     [[ "$OLD_TARGET" == "$RELEASES/"* && -d "$OLD_TARGET" ]] || fail '程序入口指向未知位置。'
@@ -894,6 +938,7 @@ main() {
   [[ "$ENABLE_AUTO" == 0 ]] || prepare+=(--enable-auto)
   [[ -z "$HOST_ACCESS" ]] || prepare+=(--host-access "$HOST_ACCESS")
   [[ "$WRITE_PATHS_SET" == 0 ]] || prepare+=(--write-paths "$WRITE_PATHS")
+  [[ -z "$AGY_PATH_OVERRIDE" ]] || prepare+=(--agy-path "$AGY_PATH_OVERRIDE")
   # This helper and its imports came from a new root-owned checkout, NOT an old venv.
   /usr/bin/python3 -E -s -B "$STAGE/manage.py" "${prepare[@]}"
 
@@ -901,6 +946,12 @@ main() {
   mapfile -t fields < <(/usr/bin/python3 -E -s -B "$STAGE/manage.py" fields --config "$CANDIDATE")
   [[ "${#fields[@]}" == 4 && "${fields[0]}" == "$APP_HOME" ]] || fail '配置读取失败。'
   local work="${fields[1]}" state="${fields[2]}" agy="${fields[3]}"
+  if [[ "$USE_EXISTING_AGY" == 1 ]]; then
+    check_existing_agy "$agy"
+    echo "正在检查已有的官方 agy：$agy"
+    (cd -- "$APP_HOME" && as_user /usr/bin/timeout 15s "$agy" --version </dev/null) \
+      || fail '已有 agy 无法启动，请检查架构、系统库或 CLI 版本。'
+  fi
   user_dir "$work"
   user_dir "$state"
   echo '正在检查本地代码和 Telegram Bot……'
@@ -925,6 +976,7 @@ main() {
   [[ ! -f "$CONFIG" ]] || cp -p -- "$CONFIG" "$BACKUP/config.env"
   [[ ! -f "$UNIT" ]] || cp -p -- "$UNIT" "$BACKUP/service"
   [[ ! -f "$CONFIG_DIR/current_commit" ]] || cp -p -- "$CONFIG_DIR/current_commit" "$BACKUP/current_commit"
+  [[ ! -f "$AGY_MANAGED_MARKER" ]] || cp -p -- "$AGY_MANAGED_MARKER" "$BACKUP/managed-agy-path"
   OLD_ACTIVE=0
   OLD_ENABLED=0
   if systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
@@ -947,7 +999,7 @@ main() {
 
   local installed_now=0
   if [[ "$BOT_UPDATE" == 0 ]]; then
-  if [[ ! -x "$agy" ]]; then
+  if [[ "$USE_EXISTING_AGY" == 0 && ! -x "$agy" ]]; then
     [[ "$agy" == "$APP_HOME/.local/bin/agy" ]] || fail '自定义 AGY_PATH 不存在，请先人工安装。'
     echo '正在安装 Google 官方 agy……'
     local official_installer
@@ -982,26 +1034,7 @@ main() {
   echo '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
   echo ' 步骤 3/3：Google 账号授权'
   echo '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
-  echo ''
-  echo '📌 授权说明：'
-  echo '  · 已有有效的 Google 授权将自动复用，无需重新登录。'
-  echo '  · 首次授权或凭证失效时，终端会直接输出 Google 授权登录网址。'
-  echo '  · 复制该链接并在浏览器打开，登录你的 Google 账号并获取授权码。'
-  echo '  · 将授权码粘贴回下方终端按回车，系统将自动完成认证并直接继续！'
-  echo ''
-
-  # 自动预接受 agy 首次使用服务条款，避免条款弹窗打断
-  local _onboarding_dir="$APP_HOME/.gemini/antigravity-cli/cache"
-  if [[ ! -f "$_onboarding_dir/onboarding.json" ]]; then
-    mkdir -p "$_onboarding_dir"
-    cat > "$_onboarding_dir/onboarding.json" <<'_ONBOARDING_EOF'
-{
-  "consumerOnboardingComplete": true,
-  "enterpriseOnboardingComplete": true,
-  "onboardingComplete": true
-}
-_ONBOARDING_EOF
-  fi
+  echo '已有有效登录会自动复用。需要登录时，请在 Google 官方终端界面完成授权。'
 
   local smoke_rc=10
   if [[ "$installed_now" == 0 && "$REAUTH" == 0 ]]; then
@@ -1012,18 +1045,8 @@ _ONBOARDING_EOF
     fi
   fi
   if needs_auth "$smoke_rc" "$REAUTH" "$installed_now"; then
-    local auth_rc=0
-    local _token_file="$APP_HOME/.gemini/antigravity-cli/antigravity-oauth-token"
-    # 若已有凭证失效或主动重授，移开旧凭据以确保直接输出全新授权链接
-    if [[ -f "$_token_file" ]]; then
-      mv -f -- "$_token_file" "$_token_file.bak.$$" || fail '无法暂存旧授权资料，已停止并保留原文件。'
-    fi
-    as_user /usr/bin/python3 -E -s -B "$STAGE/manage.py" auth-login --config "$CANDIDATE" || auth_rc=$?
-    if [[ "$auth_rc" -ne 0 ]]; then
-      [[ ! -f "$_token_file.bak.$$" ]] || mv -f -- "$_token_file.bak.$$" "$_token_file" 2>/dev/null || true
-      fail 'Google 账号授权未完成或失败。'
-    fi
-    rm -f -- "$_token_file.bak.$$" 2>/dev/null || true
+    as_user /usr/bin/python3 -E -s -B "$STAGE/manage.py" auth-login --config "$CANDIDATE" \
+      || fail 'Google 账号授权未完成或失败。'
     if as_user /usr/bin/python3 -E -s -B "$STAGE/manage.py" smoke --config "$CANDIDATE" --allow-root; then
       smoke_rc=0
     else
@@ -1075,11 +1098,15 @@ _ONBOARDING_EOF
     sleep 0.5
   done
   [[ "$ready" == 1 ]] || fail '服务没有通过应用级就绪检查；请查看 journalctl 日志。'
-  COMMITTED=1
-  if [[ "$installed_now" == 1 ]]; then
+  if [[ "$USE_EXISTING_AGY" == 1 && -f "$AGY_MANAGED_MARKER" ]]; then
+    AGY_MARKER_CHANGED=1
+    rm -f -- "$AGY_MANAGED_MARKER"
+  elif [[ "$installed_now" == 1 ]]; then
+    AGY_MARKER_CHANGED=1
     printf '%s\n' "$agy" > "$AGY_MANAGED_MARKER"
     chown root:root "$AGY_MANAGED_MARKER"; chmod 0600 "$AGY_MANAGED_MARKER"
   fi
+  COMMITTED=1
   echo '============================================='
   echo ' 🎉 安装成功！后台守护服务已启动就绪'
   echo '============================================='

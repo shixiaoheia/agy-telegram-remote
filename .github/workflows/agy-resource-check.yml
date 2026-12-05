@@ -107,3 +107,13 @@ jobs:
                   print("Headless result status:", event.get("result", {}).get("status"))
           print("Authentication required:", "auth" in (output + Path("headless.err").read_text()).lower())
           PY
+          "${sandbox[@]}" ./antigravity plugin validate --strict --json "$GITHUB_WORKSPACE"
+          "${sandbox[@]}" ./antigravity plugin install "$GITHUB_WORKSPACE"
+          "${sandbox[@]}" ./antigravity plugin list --json > plugins.json
+          grep -F 'setup-telegram-remote' plugins.json
+          echo 'Version checks in the supported base distributions'
+          for image in debian:12 ubuntu:22.04; do
+            echo "$image"
+            docker run --rm --network none -v "$scratch/antigravity:/usr/local/bin/agy:ro" \
+              --entrypoint /usr/local/bin/agy "$image" --version
+          done

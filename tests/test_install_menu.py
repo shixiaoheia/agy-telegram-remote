@@ -219,13 +219,13 @@ run_proxy_setup
     def test_blank_reprompts_not_default_install(self):
         r = self.menu("\n0\n")
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(r.stdout.count("[0/1/2/3/4/5]"), 2)
+        self.assertEqual(r.stdout.count("[0/1/2/3/4/5/6]"), 2)
         self.assertIn("MODE=exit", r.stdout)
 
     def test_invalid_reprompts(self):
         r = self.menu("9\nwrong\n1\n")
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(r.stdout.count("[0/1/2/3/4/5]"), 3)
+        self.assertEqual(r.stdout.count("[0/1/2/3/4/5/6]"), 3)
         self.assertIn("MODE=install", r.stdout)
 
     def test_eof_cancels(self):
@@ -249,7 +249,7 @@ run_proxy_setup
                            capture_output=True, text=True, timeout=5)
         self.assertEqual(r.returncode, 0)
         self.assertIn("--install", r.stdout)
-        self.assertNotIn("[0/1/2/3/4/5]", r.stdout)
+        self.assertNotIn("[0/1/2/3/4/5/6]", r.stdout)
 
     def run_main_until_privilege_boundary(self, args=(), text="", existing=False, legacy=False):
         # Stop at the privilege/deploy boundary, before any real system operation.
@@ -270,7 +270,8 @@ CONFIG="$2/config.env"
 APP="$2/app"
 shift 2
 acquire_deploy_lock() {
-  printf 'BOUNDARY mode=%s purge=%s auto=%s reauth=%s ref=%s\n' "$MODE" "$PURGE" "$ENABLE_AUTO" "$REAUTH" "$REF"
+  printf 'BOUNDARY mode=%s purge=%s auto=%s reauth=%s ref=%s existing=%s agy_path=%s\n' \
+    "$MODE" "$PURGE" "$ENABLE_AUTO" "$REAUTH" "$REF" "$USE_EXISTING_AGY" "$AGY_PATH_OVERRIDE"
   exit 88
 }
 main "$@"
@@ -328,30 +329,45 @@ main "$@"
     def test_main_one_routes_install_once(self):
         rc, output = self.run_main_until_privilege_boundary(text="1\n")
         self.assert_mode_at_boundary(rc, output, "install")
-        self.assertEqual(output.count("[0/1/2/3/4/5]"), 1)
-        self.assertIn("安装（推荐", output)
+        self.assertEqual(output.count("[0/1/2/3/4/5/6]"), 1)
+        self.assertIn("项目一键安装", output)
+
+    def test_menu_reuse_routes_to_install_with_existing_agy(self):
+        rc, output = self.run_main_until_privilege_boundary(text="6\n")
+        self.assert_mode_at_boundary(rc, output, "install")
+        self.assertIn("existing=1" if os.geteuid() == 0 else "<--use-existing-agy>", output)
+
+    def test_custom_agy_path_routes_to_existing_install_without_menu(self):
+        path = "/opt/google/agy"
+        rc, output = self.run_main_until_privilege_boundary(("--agy-path", path))
+        self.assert_mode_at_boundary(rc, output, "install")
+        self.assertNotIn("[0/1/2/3/4/5/6]", output)
+        if os.geteuid() == 0:
+            self.assertIn(f"existing=1 agy_path={path}", output)
+        else:
+            self.assertIn(f"<--agy-path> <{path}> <--use-existing-agy>", output)
 
     def test_main_two_routes_update_once(self):
         rc, output = self.run_main_until_privilege_boundary(text="2\n")
         self.assert_mode_at_boundary(rc, output, "install")
-        self.assertEqual(output.count("[0/1/2/3/4/5]"), 1)
+        self.assertEqual(output.count("[0/1/2/3/4/5/6]"), 1)
 
     def test_main_three_routes_purge_uninstall_once(self):
         rc, output = self.run_main_until_privilege_boundary(text="3\n")
         self.assert_mode_at_boundary(rc, output, "uninstall")
         self.assertIn("purge=1" if os.geteuid() == 0 else "<--purge>", output)
-        self.assertEqual(output.count("[0/1/2/3/4/5]"), 1)
+        self.assertEqual(output.count("[0/1/2/3/4/5/6]"), 1)
 
     def test_existing_install_shows_menu_before_update(self):
         rc, output = self.run_main_until_privilege_boundary(text="2\n", existing=True)
         self.assert_mode_at_boundary(rc, output, "install")
-        self.assertIn("[0/1/2/3/4/5]", output)
+        self.assertIn("[0/1/2/3/4/5/6]", output)
         self.assertIn("更新到最新版本（推荐", output)
 
     def test_legacy_install_shows_menu_before_update(self):
         rc, output = self.run_main_until_privilege_boundary(text="2\n", legacy=True)
         self.assert_mode_at_boundary(rc, output, "install")
-        self.assertIn("[0/1/2/3/4/5]", output)
+        self.assertIn("[0/1/2/3/4/5/6]", output)
 
     def test_explicit_menu_still_allows_exit_on_existing_install(self):
         rc, output = self.run_main_until_privilege_boundary(("--menu",), text="0\n", existing=True)
@@ -362,53 +378,53 @@ main "$@"
     def test_reconfigure_skips_menu(self):
         rc, output = self.run_main_until_privilege_boundary(("--reconfigure",))
         self.assert_mode_at_boundary(rc, output, "install")
-        self.assertNotIn("[0/1/2/3/4/5]", output)
+        self.assertNotIn("[0/1/2/3/4/5/6]", output)
 
     def test_main_explicit_install_skips_menu(self):
         rc, output = self.run_main_until_privilege_boundary(("--install",))
         self.assert_mode_at_boundary(rc, output, "install")
-        self.assertNotIn("[0/1/2/3/4/5]", output)
+        self.assertNotIn("[0/1/2/3/4/5/6]", output)
 
     def test_main_explicit_uninstall_skips_menu(self):
         rc, output = self.run_main_until_privilege_boundary(("--uninstall",))
         self.assert_mode_at_boundary(rc, output, "uninstall")
-        self.assertNotIn("[0/1/2/3/4/5]", output)
+        self.assertNotIn("[0/1/2/3/4/5/6]", output)
 
     def test_main_auto_approve_shortcut_preserved(self):
         rc, output = self.run_main_until_privilege_boundary(("--enable-auto-approve",))
         self.assert_mode_at_boundary(rc, output, "install")
-        self.assertNotIn("[0/1/2/3/4/5]", output)
+        self.assertNotIn("[0/1/2/3/4/5/6]", output)
         self.assertIn("auto=1" if os.geteuid() == 0 else "<--enable-auto-approve>", output)
 
     def test_main_reauth_shortcut_preserved(self):
         rc, output = self.run_main_until_privilege_boundary(("--reauth",))
         self.assert_mode_at_boundary(rc, output, "install")
-        self.assertNotIn("[0/1/2/3/4/5]", output)
+        self.assertNotIn("[0/1/2/3/4/5/6]", output)
         self.assertIn("reauth=1" if os.geteuid() == 0 else "<--reauth>", output)
 
     def test_main_ref_main_shortcut_preserved(self):
         rc, output = self.run_main_until_privilege_boundary(("--ref", "main"))
         self.assert_mode_at_boundary(rc, output, "install")
-        self.assertNotIn("[0/1/2/3/4/5]", output)
+        self.assertNotIn("[0/1/2/3/4/5/6]", output)
 
     def test_main_purge_without_uninstall_still_rejected(self):
         rc, output = self.run_main_until_privilege_boundary(("--purge",))
         self.assertNotEqual(rc, 0)
         self.assertNotIn("BOUNDARY", output)
         self.assertNotIn("FAKE_SUDO", output)
-        self.assertNotIn("[0/1/2/3/4/5]", output)
+        self.assertNotIn("[0/1/2/3/4/5/6]", output)
 
     def test_main_confirmed_purge_route_keeps_uninstall(self):
         rc, output = self.run_main_until_privilege_boundary(("--uninstall", "--purge"))
         self.assert_mode_at_boundary(rc, output, "uninstall")
-        self.assertNotIn("[0/1/2/3/4/5]", output)
+        self.assertNotIn("[0/1/2/3/4/5/6]", output)
 
     def test_unknown_flag_rejected_before_menu(self):
         rc, output = self.run_main_until_privilege_boundary(("--unknown",))
         self.assertNotEqual(rc, 0)
         self.assertNotIn("BOUNDARY", output)
         self.assertNotIn("FAKE_SUDO", output)
-        self.assertNotIn("[0/1/2/3/4/5]", output)
+        self.assertNotIn("[0/1/2/3/4/5/6]", output)
 
 
 class WizardOrderTests(unittest.TestCase):
