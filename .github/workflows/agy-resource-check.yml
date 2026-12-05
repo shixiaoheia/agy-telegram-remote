@@ -107,10 +107,24 @@ jobs:
                   print("Headless result status:", event.get("result", {}).get("status"))
           print("Authentication required:", "auth" in (output + Path("headless.err").read_text()).lower())
           PY
-          "${sandbox[@]}" ./antigravity plugin validate --strict --json "$GITHUB_WORKSPACE"
+          "${sandbox[@]}" ./antigravity plugin validate --json "$GITHUB_WORKSPACE" > validation.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          info = json.loads(Path("validation.json").read_text())
+          assert info["name"] == "agy-telegram-remote" and info["components"]["skills"] == 1, info
+          unexpected = [
+              finding for finding in info["findings"]
+              if finding["severity"] in {"warning", "error"}
+              and not (finding["severity"] == "warning" and finding["file"] == "AGENTS.md"
+                       and finding["message"].startswith("never loaded: plugins load rules only from rules/"))
+          ]
+          assert not unexpected, unexpected
+          print("Plugin manifest and setup skill validated")
+          PY
           "${sandbox[@]}" ./antigravity plugin install "$GITHUB_WORKSPACE"
           "${sandbox[@]}" ./antigravity plugin list --json > plugins.json
-          grep -F 'setup-telegram-remote' plugins.json
+          grep -F 'agy-telegram-remote' plugins.json
           echo 'Version checks in the supported base distributions'
           for image in debian:12 ubuntu:22.04; do
             echo "$image"
