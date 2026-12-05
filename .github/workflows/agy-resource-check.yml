@@ -52,7 +52,7 @@ jobs:
               with tempfile.TemporaryDirectory() as temp:
                   os.umask(0o077)
                   settings = settings_at(Path(temp))
-                  store = Store(settings.state_dir, settings.allowed, settings.max_reply)
+                  store = Store(settings.state_dir, settings.allowed, settings.max_reply, settings.retention_days)
                   bot = Bridge(settings, OfflineTelegram(), store, Runner(settings))
                   task = asyncio.create_task(bot.run())
                   for _ in range(50):
@@ -89,7 +89,7 @@ jobs:
           mkdir home
           sandbox=(env -i HOME="$scratch/home" PATH=/usr/bin:/bin TERM=dumb)
           "${sandbox[@]}" ./antigravity --version
-          "${sandbox[@]}" ./antigravity acp --help </dev/null | head -35
+          "${sandbox[@]}" ./antigravity acp --help </dev/null | sed -n '1,35p'
           printf '%s\n' '{"event":"user","message":{"content":"Reply OK without tools."}}' | \
             /usr/bin/time -f 'Headless startup peak RSS: %M KiB, exit: %x' timeout 20s "${sandbox[@]}" \
             ./antigravity --input-format stream-json --output-format stream-json --print-timeout 10s > headless.out 2> headless.err || true
