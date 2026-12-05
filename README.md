@@ -39,10 +39,10 @@ Telegram 服务需要 **64 位 Debian 12+ 或 Ubuntu 22.04+、x86-64 或 ARM64�
 | --- | ---: | ---: |
 | Bot 空闲长轮询常驻内存 | 约 34 MiB | 约 33 MiB |
 | Bot 项目文件，每个版本 | 约 1 MiB | 约 1 MiB |
-| 官方 `agy` 1.5.25 无界面冷启动峰值内存 | 约 234 MiB | 约 224 MiB |
+| 官方 `agy` 1.5.25 无界面冷启动峰值内存 | 约 231–234 MiB | 约 224–229 MiB |
 | 官方 `agy` 1.5.25 下载包 / 解压后的程序 | 约 104 / 304 MiB | 约 95 / 285 MiB |
 
-以上数据来自 Ubuntu 24.04、Python 3.12 的隔离测量。Bot 使用模拟 Telegram 长轮询，CLI 从空目录启动并运行到授权检查。两种安装方式使用同一个 Bot 和同一个官方 CLI。实际任务的内存随会话长度、附件和所调用的工具变化。磁盘还需容纳系统依赖、CLI 缓存、工作区、日志、旧版本和回退备份。选装的代理也有额外开销。 [双架构测量日志](https://github.com/shixiaoheia/agy-telegram-remote/actions/runs/47529931804)
+以上数据来自 Ubuntu 24.04、Python 3.12 的隔离测量。Bot 使用模拟 Telegram 长轮询，CLI 使用空的用户目录启动并运行到授权检查。两种安装方式使用同一个 Bot 和同一个官方 CLI。实际任务的内存随会话长度、附件和所调用的工具变化。磁盘还需容纳系统依赖、CLI 缓存、工作区、日志、旧版本和回退备份。选装的代理也有额外开销。 [双架构测量](https://github.com/shixiaoheia/agy-telegram-remote/actions/runs/47529931804) · [复测与插件验证](https://github.com/shixiaoheia/agy-telegram-remote/actions/runs/47530640767)
 
 | 用途 | 建议起步配置 | 安装前可用磁盘 |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ Telegram 服务需要 **64 位 Debian 12+ 或 Ubuntu 22.04+、x86-64 或 ARM64�
 curl -fsSL https://antigravity.google/cli/install.sh -o google-agy-install.sh && bash google-agy-install.sh
 ```
 
-接着用下面的命令安装 Telegram 服务。
+官方 CLI 可以独立使用。需要从 Telegram 发任务时，再用下面的命令安装 Bot。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shixiaoheia/agy-telegram-remote/main/install.sh -o install.sh && bash install.sh --use-existing-agy

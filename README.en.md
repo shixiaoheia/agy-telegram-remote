@@ -18,10 +18,10 @@ The Telegram service requires **64-bit Debian 12+ or Ubuntu 22.04+, x86-64 or AR
 | --- | ---: | ---: |
 | Idle bot RAM while long polling | About 34 MiB | About 33 MiB |
 | Bot project files per version | About 1 MiB | About 1 MiB |
-| Official `agy` 1.5.25 peak RAM at headless cold start | About 234 MiB | About 224 MiB |
+| Official `agy` 1.5.25 peak RAM at headless cold start | About 231–234 MiB | About 224–229 MiB |
 | Official `agy` 1.5.25 download / extracted binary | About 104 / 304 MiB | About 95 / 285 MiB |
 
-Measurements used Ubuntu 24.04 and Python 3.12. The bot polled a simulated Telegram API, and the CLI started with an empty home and ran up to its sign-in check. Both installation options run the same bot and official CLI. Active tasks use memory for their context, attachments, and tools. Allow extra disk for system packages, CLI caches, the workspace, logs, old releases, and backups. A managed proxy adds its own overhead. [Measurement logs for both architectures](https://github.com/shixiaoheia/agy-telegram-remote/actions/runs/47529931804)
+Measurements used Ubuntu 24.04 and Python 3.12. The bot polled a simulated Telegram API, and the CLI started with an empty home and ran up to its sign-in check. Both installation options run the same bot and official CLI. Active tasks use memory for their context, attachments, and tools. Allow extra disk for system packages, CLI caches, the workspace, logs, old releases, and backups. A managed proxy adds its own overhead. [Measurements for both architectures](https://github.com/shixiaoheia/agy-telegram-remote/actions/runs/47529931804) · [Repeat measurements and plugin validation](https://github.com/shixiaoheia/agy-telegram-remote/actions/runs/47530640767)
 
 | Use | Suggested starting configuration | Free disk before setup |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ Use the root account in an interactive SSH terminal on the VPS. Follow [Google's
 curl -fsSL https://antigravity.google/cli/install.sh -o google-agy-install.sh && bash google-agy-install.sh
 ```
 
-Use the following command to connect the Telegram service to that installation.
+The official CLI can run on its own. When you want to send tasks through Telegram, use the following command to set up the bot.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shixiaoheia/agy-telegram-remote/main/install.sh -o install.sh && bash install.sh --use-existing-agy
@@ -67,7 +67,7 @@ Open `agy` and enter `/setup-telegram-remote`. The guide provides SSH setup step
 curl -fsSL https://raw.githubusercontent.com/shixiaoheia/agy-telegram-remote/main/install.sh -o install.sh && bash install.sh
 ```
 
-The installer uses Chinese prompts. Select `1` for a new installation, which installs official `agy` if needed. Select `2` to update existing settings in place, `3` to review removal, `4` to change a proxy, `5` to diagnose the service, `6` to connect an existing official CLI, or `0` to exit.
+The installer uses Chinese prompts. Select `1` for a new installation, which installs official `agy` if needed. Select `2` to upgrade while keeping your settings, `3` to review removal, `4` to change a proxy, `5` to diagnose the service, `6` to connect an existing official CLI, or `0` to exit.
 
 For a new installation the installer asks about a proxy, then requests the Bot Token and numeric Telegram ID. Token input is hidden by default. When Google sign-in is needed, follow the [official terminal flow](https://antigravity.google/docs/install/?tab=cli#remote-ssh-oauth-flow). If it opens the interactive chat, enter `/exit` after signing in to return to the installer. Once the service is ready, send `/start` and then `/model` in a private chat with the bot.
 
